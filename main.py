@@ -144,6 +144,356 @@ def log_rebin(mags):
     return [max(mags[k] for k in g) for g in grp]
 
 
+_MPRIS_XML = """
+<node>
+  <interface name="org.mpris.MediaPlayer2">
+    <method name="Raise"/>
+    <method name="Quit"/>
+    <property name="CanQuit" type="b" access="read"/>
+    <property name="CanRaise" type="b" access="read"/>
+    <property name="HasTrackList" type="b" access="read"/>
+    <property name="Identity" type="s" access="read"/>
+    <property name="DesktopEntry" type="s" access="read"/>
+    <property name="SupportedUriSchemes" type="as" access="read"/>
+    <property name="SupportedMimeTypes" type="as" access="read"/>
+  </interface>
+  <interface name="org.mpris.MediaPlayer2.Player">
+    <method name="Next"/>
+    <method name="Previous"/>
+    <method name="Pause"/>
+    <method name="PlayPause"/>
+    <method name="Stop"/>
+    <method name="Play"/>
+    <method name="Seek"><arg type="x" direction="in"/></method>
+    <method name="SetPosition"><arg type="o" direction="in"/><arg type="x" direction="in"/></method>
+    <property name="PlaybackStatus" type="s" access="read"/>
+    <property name="Metadata" type="a{sv}" access="read"/>
+    <property name="Volume" type="d" access="readwrite"/>
+    <property name="Position" type="x" access="read"/>
+    <property name="Rate" type="d" access="read"/>
+    <property name="MinimumRate" type="d" access="read"/>
+    <property name="MaximumRate" type="d" access="read"/>
+    <property name="CanGoNext" type="b" access="read"/>
+    <property name="CanGoPrevious" type="b" access="read"/>
+    <property name="CanPlay" type="b" access="read"/>
+    <property name="CanPause" type="b" access="read"/>
+    <property name="CanSeek" type="b" access="read"/>
+    <property name="CanControl" type="b" access="read"/>
+  </interface>
+</node>
+"""
+_MPRIS_PATH = "/org/mpris/MediaPlayer2"
+_MPRIS_ROOT = "org.mpris.MediaPlayer2"
+_MPRIS_PLAYER = "org.mpris.MediaPlayer2.Player"
+
+
+class MprisService:
+    """GNOME bildirim alanı / kilit ekranı medya denetimi için MPRIS arayüzü."""
+
+    def __init__(self, win):
+        self.win = win
+        self.conn = None
+        self._last = None
+        self.owner_id = Gio.bus_own_name(
+            Gio.BusType.SESSION, f"{_MPRIS_ROOT}.met_music_player",
+            Gio.BusNameOwnerFlags.NONE, self._on_bus, None, None,
+        )
+
+    def _on_bus(self, conn, _name):
+        self.conn = conn
+        node = Gio.DBusNodeInfo.new_for_xml(_MPRIS_XML)
+        for iface in node.interfaces:
+            conn.register_object(
+                _MPRIS_PATH, iface, self._on_call, self._on_get, self._on_set)
+
+    def close(self):
+        Gio.bus_unown_name(self.owner_id)
+
+    def _status(self):
+        if self.win.current < 0:
+            return "Stopped"
+        return "Playing" if self.win.playing else "Paused"
+
+    def _metadata(self):
+        w = self.win
+        if not (0 <= w.current < len(w.playlist)):
+            return {"mpris:trackid": GLib.Variant("o", "/org/mpris/MediaPlayer2/TrackList/NoTrack")}
+        t = w.playlist[w.current]
+        md = {
+            "mpris:trackid": GLib.Variant("o", f"/com/emrah/mp3player/track/{w.current}"),
+            "xesam:title": GLib.Variant("s", t["title"]),
+            "xesam:url": GLib.Variant("s", Gst.filename_to_uri(t["path"])),
+        }
+        dur = int((t.get("duration") or 0) * 1_000_000)
+        if dur:
+            md["mpris:length"] = GLib.Variant("x", dur)
+        return md
+
+    def _props(self, iface):
+        w = self.win
+        has = bool(w.playlist)
+        if iface == _MPRIS_ROOT:
+            return {
+                "CanQuit": GLib.Variant("b", True),
+                "CanRaise": GLib.Variant("b", True),
+                "HasTrackList": GLib.Variant("b", False),
+                "Identity": GLib.Variant("s", "MET Music Player"),
+                "DesktopEntry": GLib.Variant("s", APP_ID),
+                "SupportedUriSchemes": GLib.Variant("as", ["file"]),
+                "SupportedMimeTypes": GLib.Variant("as", ["audio/mpeg"]),
+            }
+        pos = w._position_sec()
+        return {
+            "PlaybackStatus": GLib.Variant("s", self._status()),
+            "Metadata": GLib.Variant("a{sv}", self._metadata()),
+            "Volume": GLib.Variant("d", w.player.get_property("volume")),
+            "Position": GLib.Variant("x", int((pos or 0) * 1_000_000)),
+            "Rate": GLib.Variant("d", 1.0),
+            "MinimumRate": GLib.Variant("d", 1.0),
+            "MaximumRate": GLib.Variant("d", 1.0),
+            "CanGoNext": GLib.Variant("b", has),
+            "CanGoPrevious": GLib.Variant("b", has),
+            "CanPlay": GLib.Variant("b", has),
+            "CanPause": GLib.Variant("b", has),
+            "CanSeek": GLib.Variant("b", has),
+            "CanControl": GLib.Variant("b", True),
+        }
+
+    def _on_get(self, _conn, _sender, _path, iface, prop):
+        return self._props(iface).get(prop)
+
+    def _on_set(self, _conn, _sender, _path, iface, prop, value):
+        if iface == _MPRIS_PLAYER and prop == "Volume":
+            self.win.player.set_property("volume", max(0.0, min(1.0, value.get_double())))
+            return True
+        return False
+
+    def _on_call(self, _conn, _sender, _path, iface, method, params, inv):
+        w = self.win
+        if iface == _MPRIS_ROOT:
+            if method == "Raise":
+                w.present()
+            elif method == "Quit":
+                w.get_application().quit()
+        else:
+            if method == "Next":
+                w.play_next(manual=True)
+            elif method == "Previous":
+                w.play_prev()
+            elif method == "PlayPause":
+                w.toggle_play()
+            elif method == "Play" and not w.playing:
+                w.toggle_play()
+            elif method in ("Pause", "Stop") and w.playing:
+                w.toggle_play()
+            elif method == "Seek":
+                pos = w._position_sec()
+                if pos is not None:
+                    self._seek_abs(pos * 1_000_000 + params.unpack()[0])
+            elif method == "SetPosition":
+                self._seek_abs(params.unpack()[1])
+        inv.return_value(None)
+
+    def _seek_abs(self, usec):
+        ok, dur = self.win.player.query_duration(Gst.Format.TIME)
+        if ok and dur > 0:
+            self.win._seek_fraction(usec * 1000 / dur)
+
+    def notify(self):
+        """Durum/parça değişince GNOME'a bildir."""
+        if self.conn is None:
+            return
+        state = (self._status(), self.win.current, len(self.win.playlist))
+        if state == self._last:
+            return
+        self._last = state
+        props = self._props(_MPRIS_PLAYER)
+        props.pop("Position")
+        self.conn.emit_signal(
+            None, _MPRIS_PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            GLib.Variant("(sa{sv}as)", (_MPRIS_PLAYER, props, [])),
+        )
+
+
+_SNI_PATH = "/StatusNotifierItem"
+_MENU_PATH = "/MenuBar"
+_SNI_XML = """<node>
+  <interface name="org.kde.StatusNotifierItem">
+    <method name="ContextMenu"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
+    <method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method>
+    <property name="Category" type="s" access="read"/>
+    <property name="Id" type="s" access="read"/>
+    <property name="Title" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="WindowId" type="i" access="read"/>
+    <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
+    <property name="OverlayIconName" type="s" access="read"/>
+    <property name="OverlayIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionIconName" type="s" access="read"/>
+    <property name="AttentionIconPixmap" type="a(iiay)" access="read"/>
+    <property name="AttentionMovieName" type="s" access="read"/>
+    <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
+    <property name="ItemIsMenu" type="b" access="read"/>
+    <property name="Menu" type="o" access="read"/>
+  </interface>
+</node>"""
+_MENU_XML = """<node>
+  <interface name="com.canonical.dbusmenu">
+    <method name="GetLayout"><arg name="parentId" type="i" direction="in"/><arg name="recursionDepth" type="i" direction="in"/><arg name="propertyNames" type="as" direction="in"/><arg name="revision" type="u" direction="out"/><arg name="layout" type="(ia{sv}av)" direction="out"/></method>
+    <method name="GetGroupProperties"><arg name="ids" type="ai" direction="in"/><arg name="propertyNames" type="as" direction="in"/><arg name="properties" type="a(ia{sv})" direction="out"/></method>
+    <method name="GetProperty"><arg name="id" type="i" direction="in"/><arg name="name" type="s" direction="in"/><arg name="value" type="v" direction="out"/></method>
+    <method name="Event"><arg name="id" type="i" direction="in"/><arg name="eventId" type="s" direction="in"/><arg name="data" type="v" direction="in"/><arg name="timestamp" type="u" direction="in"/></method>
+    <method name="EventGroup"><arg name="events" type="a(isvu)" direction="in"/><arg name="idErrors" type="ai" direction="out"/></method>
+    <method name="AboutToShow"><arg name="id" type="i" direction="in"/><arg name="updateNeeded" type="b" direction="out"/></method>
+    <method name="AboutToShowGroup"><arg name="ids" type="ai" direction="in"/><arg name="updatesNeeded" type="ai" direction="out"/><arg name="idErrors" type="ai" direction="out"/></method>
+    <signal name="LayoutUpdated"><arg name="revision" type="u"/><arg name="parent" type="i"/></signal>
+    <property name="Version" type="u" access="read"/>
+    <property name="TextDirection" type="s" access="read"/>
+    <property name="Status" type="s" access="read"/>
+    <property name="IconThemePath" type="as" access="read"/>
+  </interface>
+</node>"""
+_MENU_ITEMS = ((1, "Göster"), (2, "Oynat / Duraklat"), (3, "Önceki"), (4, "Sonraki"), (5, "Çıkış"))
+_TITLE = "MET Music Player"
+
+
+class TrayIcon:
+    """Üst çubuk simgesi: StatusNotifierItem + mini DBusMenu (saf Gio.DBus).
+
+    İzleyici (GNOME AppIndicator eklentisi) yoksa `registered` False kalır ve
+    pencere kapatılınca uygulama normal şekilde çıkar.
+    """
+
+    def __init__(self, actions, on_activate):
+        self.actions = actions  # {menu_id: callable}
+        self.on_activate = on_activate
+        self.service = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
+        self.registered = False
+        self.conn = None
+
+    def start(self):
+        try:
+            self.conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        except GLib.Error:
+            return
+        sni = Gio.DBusNodeInfo.new_for_xml(_SNI_XML)
+        menu = Gio.DBusNodeInfo.new_for_xml(_MENU_XML)
+        try:
+            self.conn.register_object(
+                _SNI_PATH, sni.interfaces[0], self._sni_call, self._sni_get, None)
+            self.conn.register_object(
+                _MENU_PATH, menu.interfaces[0], self._menu_call, self._menu_get, None)
+        except GLib.Error:
+            return  # aynı süreçte ikinci pencere: simge zaten kayıtlı
+        Gio.bus_own_name_on_connection(
+            self.conn, self.service, Gio.BusNameOwnerFlags.NONE, None, None)
+        if self._register():
+            return
+        GLib.timeout_add_seconds(20, self._register)
+
+    def _register(self):
+        """True döndürürse zamanlayıcı yeniden dener (GLib sözleşmesi tersidir)."""
+        try:
+            proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SESSION, Gio.DBusProxyFlags.NONE, None,
+                "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+                "org.kde.StatusNotifierWatcher", None)
+            proxy.call_sync(
+                "RegisterStatusNotifierItem", GLib.Variant("(s)", (self.service,)),
+                Gio.DBusCallFlags.NONE, -1, None)
+        except GLib.Error:
+            return True
+        self.registered = True
+        return False
+
+    def _sni_get(self, _c, _s, _p, _i, name):
+        return {
+            "Category": GLib.Variant("s", "ApplicationStatus"),
+            "Id": GLib.Variant("s", "mp3-player"),
+            "Title": GLib.Variant("s", _TITLE),
+            "Status": GLib.Variant("s", "Active"),
+            "WindowId": GLib.Variant("i", 0),
+            "IconName": GLib.Variant("s", "mp3-player"),
+            "IconPixmap": GLib.Variant("a(iiay)", []),
+            "OverlayIconName": GLib.Variant("s", ""),
+            "OverlayIconPixmap": GLib.Variant("a(iiay)", []),
+            "AttentionIconName": GLib.Variant("s", ""),
+            "AttentionIconPixmap": GLib.Variant("a(iiay)", []),
+            "AttentionMovieName": GLib.Variant("s", ""),
+            "ToolTip": GLib.Variant("(sa(iiay)ss)", ("", [], _TITLE, "")),
+            "ItemIsMenu": GLib.Variant("b", False),
+            "Menu": GLib.Variant("o", _MENU_PATH),
+        }.get(name)
+
+    def _menu_get(self, _c, _s, _p, _i, name):
+        return {
+            "Version": GLib.Variant("u", 3),
+            "TextDirection": GLib.Variant("s", "ltr"),
+            "Status": GLib.Variant("s", "normal"),
+            "IconThemePath": GLib.Variant("as", []),
+        }.get(name)
+
+    def _sni_call(self, _c, _s, _p, _i, method, _params, inv):
+        if method in ("Activate", "SecondaryActivate"):
+            self.on_activate()
+        inv.return_value(None)
+
+    @staticmethod
+    def _props(menu_id, wanted=()):
+        if menu_id == 0:
+            props = {"children-display": GLib.Variant("s", "submenu")}
+        else:
+            label = dict(_MENU_ITEMS).get(menu_id, "")
+            props = {"label": GLib.Variant("s", label),
+                     "enabled": GLib.Variant("b", True),
+                     "visible": GLib.Variant("b", True)}
+        if wanted:
+            props = {k: v for k, v in props.items() if k in wanted}
+        return props
+
+    def _node(self, menu_id, wanted=()):
+        kids = []
+        if menu_id == 0:
+            kids = [GLib.Variant("(ia{sv}av)", (i, self._props(i, wanted), []))
+                    for i, _ in _MENU_ITEMS]
+        return (menu_id, self._props(menu_id, wanted), kids)
+
+    def _menu_call(self, _c, _s, _p, _i, method, params, inv):
+        if method == "GetLayout":
+            parent, _depth, wanted = params.unpack()
+            inv.return_value(GLib.Variant("(u(ia{sv}av))", (1, self._node(parent, tuple(wanted)))))
+        elif method == "GetGroupProperties":
+            ids, wanted = params.unpack()
+            inv.return_value(GLib.Variant(
+                "(a(ia{sv}))", ([(i, self._props(i, tuple(wanted))) for i in ids],)))
+        elif method == "GetProperty":
+            menu_id, name = params.unpack()
+            inv.return_value(GLib.Variant(
+                "(v)", (self._props(menu_id).get(name, GLib.Variant("s", "")),)))
+        elif method == "Event":
+            menu_id, event, _data, _ts = params.unpack()
+            self._event(menu_id, event)
+            inv.return_value(None)
+        elif method == "EventGroup":
+            for menu_id, event, _data, _ts in params.unpack()[0]:
+                self._event(menu_id, event)
+            inv.return_value(GLib.Variant("(ai)", ([],)))
+        elif method == "AboutToShow":
+            inv.return_value(GLib.Variant("(b)", (False,)))
+        elif method == "AboutToShowGroup":
+            inv.return_value(GLib.Variant("(aiai)", ([], [])))
+        else:
+            inv.return_error_literal(
+                Gio.dbus_error_quark(), Gio.DBusError.UNKNOWN_METHOD, method)
+
+    def _event(self, menu_id, event):
+        if event == "clicked" and menu_id in self.actions:
+            self.actions[menu_id]()
+
+
 class Mp3PlayerWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app)
@@ -176,7 +526,27 @@ class Mp3PlayerWindow(Adw.ApplicationWindow):
         self._setup_dnd()
         self._load_playlist()
         self._refresh_list()
+        self.mpris = MprisService(self)
+        self.tray = TrayIcon(
+            {1: self.present, 2: self.toggle_play, 3: self.play_prev,
+             4: lambda: self.play_next(manual=True), 5: app.quit},
+            self.toggle_visible)
+        self.tray.start()
+        self.connect("close-request", self._on_close_request)
         GLib.timeout_add(500, self._tick)
+
+    def toggle_visible(self):
+        if self.is_visible() and self.is_active():
+            self.set_visible(False)
+        else:
+            self.present()
+
+    def _on_close_request(self, _win):
+        # Tepsi simgesi varsa çarpı yalnızca gizler; müzik arkada sürer.
+        if self.tray.registered:
+            self.set_visible(False)
+            return True
+        return False
 
     # ---- Arayüz ----
     def _build_ui(self):
@@ -465,6 +835,8 @@ class Mp3PlayerWindow(Adw.ApplicationWindow):
     def _update_play_button(self):
         icon = "media-playback-pause-symbolic" if self.playing else "media-playback-start-symbolic"
         self.btn_play.set_icon_name(icon)
+        if getattr(self, "mpris", None):
+            self.mpris.notify()
 
     def _on_eos(self, _bus, _msg):
         GLib.idle_add(self.play_next)
@@ -757,6 +1129,7 @@ class Mp3PlayerApp(Adw.Application):
         win = self.props.active_window
         if not win:
             win = Mp3PlayerWindow(self)
+            self.hold()  # pencere gizliyken de süreç yaşasın; çıkış app.quit()
         win.present()
 
 

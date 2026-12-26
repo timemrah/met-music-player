@@ -6,6 +6,6 @@ Icon=mp3-player
 StartupWMClass=com.emrah.mp3player
 Terminal=false
 Type=Application
-Categories=Audio;Music;Player;
+Categories=AudioVideo;Audio;Player;
 Keywords=mp3;music;player;playlist;
 StartupNotify=true
