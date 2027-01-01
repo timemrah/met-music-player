@@ -1123,13 +1123,21 @@ class Mp3PlayerWindow(Adw.ApplicationWindow):
 
 class Mp3PlayerApp(Adw.Application):
     def __init__(self):
-        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
 
-    def do_activate(self):
+    def _window(self):
         win = self.props.active_window
         if not win:
             win = Mp3PlayerWindow(self)
             self.hold()  # pencere gizliyken de süreç yaşasın; çıkış app.quit()
+        return win
+
+    def do_activate(self):
+        self._window().present()
+
+    def do_open(self, files, *_args):
+        win = self._window()
+        win.add_paths(files)
         win.present()
 
 

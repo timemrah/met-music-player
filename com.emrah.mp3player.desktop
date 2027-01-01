@@ -1,11 +1,12 @@
 [Desktop Entry]
 Name=MET Music Player
 Comment=Sade modern müzik çalar (playlist, sürükle-bırak, karışık çalma)
-Exec=mp3-player
+Exec=mp3-player %F
 Icon=mp3-player
 StartupWMClass=com.emrah.mp3player
 Terminal=false
 Type=Application
 Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;
 Keywords=mp3;music;player;playlist;
 StartupNotify=true
