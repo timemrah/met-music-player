@@ -584,22 +584,28 @@ class Mp3PlayerWindow(Adw.ApplicationWindow):
         self.empty_label.set_valign(Gtk.Align.CENTER)
 
         self.listbox = Gtk.ListBox()
-        self.listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.listbox.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
+        # Açıkken tek tıklama seçim yerine etkinleştirmeye gider; kapalıyken
+        # tıklama seçer (Ctrl ekler/çıkarır, Shift odakla aralık seçer),
+        # çift tıklama row-activated verir.
+        self.listbox.set_activate_on_single_click(False)
+        self.listbox.connect("row-activated", self._on_row_activated)
         self.listbox.add_css_class("boxed-list")
 
         self.stack = Gtk.Stack()
         self.stack.set_vexpand(True)
         self.stack.add_named(self.empty_label, "empty")
         scrolled = Gtk.ScrolledWindow()
+        self.scrolled = scrolled
         scrolled.set_child(self.listbox)
         scrolled.set_vexpand(True)
         self.stack.add_named(scrolled, "list")
         root.append(self.stack)
 
-        click = Gtk.GestureClick.new()
-        click.set_button(1)
-        click.connect("pressed", self._on_list_pressed)
-        self.listbox.add_controller(click)
+        right_click = Gtk.GestureClick.new()
+        right_click.set_button(3)
+        right_click.connect("pressed", self._on_list_right_click)
+        self.listbox.add_controller(right_click)
 
         key = Gtk.EventControllerKey.new()
         key.connect("key-pressed", self._on_key_pressed)
@@ -685,7 +691,7 @@ class Mp3PlayerWindow(Adw.ApplicationWindow):
                     found.append(os.path.join(root, name))
         return sorted(found)
 
-    def add_paths(self, gio_files):
+    def add_paths(self, gio_files, prepend=False):
         new_files = []
         for gf in gio_files:
             path = gf.get_path()
@@ -695,7 +701,26 @@ class Mp3PlayerWindow(Adw.ApplicationWindow):
                 new_files.extend(self._collect_mp3s(path))
             elif path.lower().endswith(".mp3") and os.path.isfile(path):
                 new_files.append(path)
+        # Aynı dosya birden geldiyse tekilleştir, sırayı koru
+        seen = set()
+        new_files = [p for p in new_files if not (p in seen or seen.add(p))]
         if not new_files:
+            return
+        if prepend:
+            # "Birlikte Aç": açılan parçaları listenin en üstüne al ve ilkini çal.
+            # Listede zaten olan parça üste taşınır, kopya oluşmaz.
+            by_path = {t["path"]: t for t in self.playlist}
+            top = []
+            for path in new_files:
+                track = by_path.get(path)
+                if track is None:
+                    title, duration = track_info(path)
+                    track = {"path": path, "title": title, "duration": duration}
+                top.append(track)
+            self.playlist = top + [t for t in self.playlist if t["path"] not in seen]
+            self._refresh_list()
+            self._save_playlist()
+            self.play_index(0, autoplay=True)
             return
         existing = {t["path"] for t in self.playlist}
         added = 0
@@ -737,6 +762,9 @@ class Mp3PlayerWindow(Adw.ApplicationWindow):
         self._highlight_current()
 
     def _highlight_current(self):
+        # MULTIPLE seçimde select_row tek başına eskisini bırakabilir;
+        # vurgu her seferinde yalnızca çalan parçada olsun.
+        self.listbox.unselect_all()
         for i in range(len(self.playlist)):
             row = self.listbox.get_row_at_index(i)
             if row is None:
@@ -1038,40 +1066,123 @@ class Mp3PlayerWindow(Adw.ApplicationWindow):
         self.add_paths(files)
         return True
 
-    def _on_list_pressed(self, _gesture, n_press, x, y):
-        if n_press != 2:
-            return
-        row = self.listbox.get_row_at_y(y)
-        if row is not None:
-            self.play_index(row.get_index(), autoplay=True)
+    def _on_row_activated(self, _listbox, row):
+        self.play_index(row.get_index(), autoplay=True)
 
     def _on_key_pressed(self, _ctl, keyval, _keycode, _state):
         if keyval in (Gdk.KEY_Delete, Gdk.KEY_BackSpace):
-            row = self.listbox.get_selected_row()
-            if row is not None:
-                self._remove_index(row.get_index())
+            rows = self.listbox.get_selected_rows()
+            if rows:
+                self._remove_indices([r.get_index() for r in rows])
                 return True
         return False
 
-    def _remove_index(self, index):
-        if not (0 <= index < len(self.playlist)):
+    def _on_list_right_click(self, _gesture, _n_press, _x, _y):
+        row = self.listbox.get_row_at_y(_y)
+        if row is None:
             return
-        was_current = index == self.current
-        del self.playlist[index]
-        if not self.playlist:
+        index = row.get_index()
+        # Sağ tıklanan satır seçimde değilse dosyadaki gibi onu tek seçili yap;
+        # seçimdeyse çoklu seçim korunur.
+        if row not in self.listbox.get_selected_rows():
+            self.listbox.unselect_all()
+            self.listbox.select_row(row)
+        selected = sorted(r.get_index() for r in self.listbox.get_selected_rows())
+
+        popover = Gtk.Popover()
+        popover.set_parent(row)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        box.set_margin_top(6)
+        box.set_margin_bottom(6)
+        box.set_margin_start(6)
+        box.set_margin_end(6)
+        popover.set_child(box)
+        popover.connect("closed", lambda *_a: popover.unparent())
+
+        def keep_this(_btn):
+            popover.popdown()
+            popover.unparent()
+            self._keep_only([index])
+
+        def keep_selected(_btn):
+            popover.popdown()
+            popover.unparent()
+            self._keep_only(selected)
+
+        def remove_selected(_btn):
+            popover.popdown()
+            popover.unparent()
+            self._remove_indices(selected)
+
+        btn_this = Gtk.Button(label="Sadece bunu bırak")
+        btn_this.connect("clicked", keep_this)
+        box.append(btn_this)
+        btn_remove = Gtk.Button(label="Kaldır")
+        btn_remove.connect("clicked", remove_selected)
+        box.append(btn_remove)
+        if len(selected) > 1:
+            btn_selected = Gtk.Button(label="Sadece seçilileri bırak")
+            btn_selected.connect("clicked", keep_selected)
+            box.append(btn_selected)
+        self._context_popover = popover
+        popover.popup()
+
+    def _keep_only(self, indices):
+        keep = sorted({i for i in indices if 0 <= i < len(self.playlist)})
+        if not keep or len(keep) == len(self.playlist):
+            return
+        current_kept = self.current in keep
+        self.playlist = [self.playlist[i] for i in keep]
+        if current_kept:
+            # Çalan parça kaldıysa akışı bölmeden yalnızca sırası değişir.
+            self.current = keep.index(self.current)
+            self._refresh_list()
+        else:
+            # Kalan parça kendiliğinden başlamasın; yüklensin, duraklasın.
+            self.current = 0
+            self._refresh_list()
+            self._load_current(play=False)
+        self._save_playlist()
+
+    def _remove_indices(self, indices):
+        remove = {i for i in indices if 0 <= i < len(self.playlist)}
+        if not remove:
+            return
+        if len(remove) == len(self.playlist):
             self.player.set_state(Gst.State.NULL)
+            self.playlist.clear()
             self.current = -1
             self.playing = False
             self.now_label.set_text("Çalan parça yok")
             self._update_play_button()
-        elif was_current:
-            self.player.set_state(Gst.State.NULL)
-            self.current = min(index, len(self.playlist) - 1)
-            self._load_current(play=True)
-        elif index < self.current:
-            self.current -= 1
+            self._refresh_list()
+            self._save_playlist()
+            return
+        was_current = self.current in remove
+        old_current = self.current
+        # Liste yenilenirken kaydırma en üste atlamasın diye konumu sakla.
+        vadj = self.scrolled.get_vadjustment()
+        scroll_value = vadj.get_value()
+        self.playlist = [t for i, t in enumerate(self.playlist) if i not in remove]
+        if was_current:
+            before = sum(1 for i in range(old_current) if i not in remove)
+            self.current = min(before, len(self.playlist) - 1)
+        elif old_current != -1:
+            self.current = old_current - sum(1 for i in remove if i < old_current)
         self._refresh_list()
         self._save_playlist()
+        if was_current:
+            self._load_current(play=True)
+
+        def restore_scroll():
+            vadj.set_value(scroll_value)
+            return GLib.SOURCE_REMOVE
+
+        vadj.set_value(scroll_value)
+        GLib.idle_add(restore_scroll)
+
+    def _remove_index(self, index):
+        self._remove_indices([index])
 
     def _on_open_folder(self, _btn):
         dlg = Gtk.FileDialog.new()
@@ -1137,7 +1248,7 @@ class Mp3PlayerApp(Adw.Application):
 
     def do_open(self, files, *_args):
         win = self._window()
-        win.add_paths(files)
+        win.add_paths(files, prepend=True)
         win.present()
 
 
